@@ -225,8 +225,11 @@ End-to-end hardware tests follow [docs/hardware_test_checklist.md](docs/hardware
 
 ## Author
 
-**[Your Name]** – Electronics & Communication Engineering
-[LinkedIn](https://www.linkedin.com/in/your-profile) · [Email](mailto:your.email@example.com)
+**Shija KJ**  
+Electronics & Communication Engineering
+
+- **LinkedIn:** https://www.linkedin.com/in/shija-kj-a91558335/
+- **Email:** shijaelizabeth070@gmail.com
 
 ## License
 
