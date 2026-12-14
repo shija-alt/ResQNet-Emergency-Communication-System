@@ -1,0 +1,741 @@
+rules_version = '2';
+
+// ResQNet - Cloud Firestore security rules.
+// Structure: docs/firestore_schema.md  |  Python mirror: backend/rescue_centre/schema.py
+//
+// Principles
+//  * Phone users (anonymous Firebase Auth) see and write ONLY their own data.
+//  * Staff = signed-in, non-anonymous account with an active staff/{uid} doc.
+//    staff docs are created with the Admin SDK only, never from a client.
+//      role 'operator' : approve / reject / update status / reply
+//      role 'viewer'   : read-only
+//  * Emergency records, messages and status history can NEVER be deleted
+//    from any client.
+//  * Phase 2: the Node 4 bridge is a restricted account, NOT the Admin SDK.
+//    Bridge = signed-in, non-anonymous account with an active bridges/{uid}
+//    doc (Admin SDK only). It may create mesh records as PENDING, add mesh
+//    details, store mesh copies of user messages, GPS trail, session map and
+//    Node 4 status. It can never change rescue status, read phone reports,
+//    users or staff, or delete anything.
+//  * Every status change is paired with an immutable status_history/v{n}
+//    entry in the same batch; the version number makes concurrent staff
+//    updates fail safely instead of overwriting each other.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ------------------------------------------------------------ helpers
+
+    function signedIn() { return request.auth != null; }
+    function uid() { return request.auth.uid; }
+    function isAnonymous() {
+      return request.auth.token.firebase.sign_in_provider == 'anonymous';
+    }
+
+    function staffPath() { return /databases/$(database)/documents/staff/$(uid()); }
+    function isStaff() {
+      return signedIn() && !isAnonymous()
+        && exists(staffPath())
+        && get(staffPath()).data.active == true
+        && get(staffPath()).data.role in ['operator', 'viewer'];
+    }
+    function isOperator() {
+      return isStaff() && get(staffPath()).data.role == 'operator';
+    }
+
+    // Phase 2 bridge account (backend/rescue_centre/bridge).
+    function bridgePath() { return /databases/$(database)/documents/bridges/$(uid()); }
+    function isBridge() {
+      return signedIn() && !isAnonymous()
+        && exists(bridgePath())
+        && get(bridgePath()).data.active == true;
+    }
+
+    // Mesh sender account (backend/rescue_centre/mesh_sender): delivers staff
+    // replies and status lines to the phone through Node 4 /api/reply.
+    // Separate from the bridge; active mesh_senders/{uid} doc (Admin SDK only).
+    // LEAST PRIVILEGE: it reads only mesh_delivery/{sosId} (status, version, note,
+    // session IDs), staff replies and its own user_notifications - never the SOS
+    // record, the status history, phone reports, locations, users or staff.
+    function senderPath() { return /databases/$(database)/documents/mesh_senders/$(uid()); }
+    function isMeshSender() {
+      return signedIn() && !isAnonymous()
+        && exists(senderPath())
+        && get(senderPath()).data.active == true;
+    }
+
+    function teamPath(id) { return /databases/$(database)/documents/rescue_teams/$(id); }
+    function personnelPath(id) { return /databases/$(database)/documents/rescue_personnel/$(id); }
+    function assignmentPath(id) { return /databases/$(database)/documents/rescue_assignments/$(id); }
+
+    function reportPath(sosId) { return /databases/$(database)/documents/sos_reports/$(sosId); }
+    function requestPath(sosId) { return /databases/$(database)/documents/sos_requests/$(sosId); }
+    function historyPath(sosId, v) {
+      return /databases/$(database)/documents/sos_requests/$(sosId)/status_history/$('v' + string(v));
+    }
+
+    function validSosId(id) { return id is string && id.matches('^[0-9A-F]{8}$'); }
+    function validTag(t) { return t is string && t.matches('^[0-9A-Z]{4}$'); }
+
+    // Owner of an SOS = the phone user who created its sos_reports entry.
+    function ownsReport(sosId) {
+      return signedIn() && exists(reportPath(sosId))
+        && get(reportPath(sosId)).data.ownerUid == uid();
+    }
+
+    // ------------------------------------------------------------ status model
+    // Keep in sync with schema.py (checked by backend/tests/test_schema.py).
+
+    function allowedNext(s) {
+      return s == 'PENDING' ? ['APPROVED', 'REJECTED', 'CANCELLED']
+        : s == 'APPROVED' ? ['TEAM_ASSIGNED', 'CANCELLED']
+        : s == 'TEAM_ASSIGNED' ? ['RESCUE_DISPATCHED', 'CANCELLED']
+        : s == 'RESCUE_DISPATCHED' ? ['REACHED_LOCATION', 'CANCELLED']
+        : s == 'REACHED_LOCATION' ? ['RESCUE_IN_PROGRESS', 'CANCELLED']
+        : s == 'RESCUE_IN_PROGRESS' ? ['RESOLVED', 'CANCELLED']
+        : [];
+    }
+    function chatClosed(s) { return s in ['REJECTED', 'RESOLVED', 'CANCELLED']; }
+
+    function stampFields(s) {
+      return s == 'APPROVED' ? ['approvedAt', 'approvedBy']
+        : s == 'REJECTED' ? ['rejectedAt', 'rejectedBy', 'rejectionReason']
+        : s == 'TEAM_ASSIGNED' ? ['assignedAt', 'assignedBy', 'currentAssignmentId', 'assignedTeam', 'assignedPersonnelCount']
+        : s == 'RESCUE_DISPATCHED' ? ['dispatchedAt', 'dispatchedBy']
+        : s == 'REACHED_LOCATION' ? ['reachedAt', 'reachedBy']
+        : s == 'RESCUE_IN_PROGRESS' ? ['inProgressAt', 'inProgressBy']
+        : s == 'RESOLVED' ? ['resolvedAt', 'resolvedBy']
+        : s == 'CANCELLED' ? ['cancelledAt', 'cancelledBy']
+        : [];
+    }
+    function stampsOk(d, s, f) {
+      return d[f[0]] == request.time && d[f[1]] == uid()
+        && (s != 'REJECTED'
+            || (d.rejectionReason is string
+                && d.rejectionReason.trim().size() >= 3
+                && d.rejectionReason.size() <= 500));
+    }
+
+    // ------------------------------------------------------------ value checks
+
+    function validLocation(l) {
+      return l == null || (l is map
+        && l.lat is number && l.lat >= -90 && l.lat <= 90
+        && l.lon is number && l.lon >= -180 && l.lon <= 180);
+    }
+    function validBattery(b) {
+      return b == null || (b is map && b.percent is int
+        && b.percent >= 0 && b.percent <= 100 && b.isTest is bool);
+    }
+
+    // ============================================================ sos_reports
+    // The phone's own copy of its SOS. Owner-only. Idempotent set(merge) from
+    // the offline queue. Contains NO rescue status (staff-only field).
+
+    function reportKeys() {
+      return ['sosId', 'ownerUid', 'meshUserId', 'category', 'simulated',
+              'meshMessage', 'deviceCreatedAt', 'location', 'battery',
+              'gatewayAck', 'sessionIds', 'lastLocation', 'updatedAt'];
+    }
+    function validReport(sosId, d) {
+      return d.keys().hasOnly(reportKeys())
+        && d.sosId == sosId
+        && d.ownerUid == uid()
+        && d.category in ['MEDICAL', 'FIRE', 'ACCIDENT', 'OTHER']
+        && d.simulated is bool
+        && d.meshMessage is string && d.meshMessage.size() <= 63
+        && d.gatewayAck in ['PENDING', 'DELIVERED', 'NOT_CONFIRMED']
+        && (d.get('deviceCreatedAt', null) == null || d.deviceCreatedAt is timestamp)
+        && validLocation(d.get('location', null))
+        && validLocation(d.get('lastLocation', null))
+        && validBattery(d.get('battery', null))
+        && (!('sessionIds' in d) || (d.sessionIds is list && d.sessionIds.size() <= 20));
+    }
+
+    match /sos_reports/{sosId} {
+      allow read: if isStaff() || (signedIn() && resource.data.ownerUid == uid());
+      allow create: if signedIn() && validSosId(sosId)
+        && validReport(sosId, request.resource.data);
+      allow update: if signedIn() && resource.data.ownerUid == uid()
+        && validReport(sosId, request.resource.data)
+        // a report can never be switched to another SOS category after the fact
+        && request.resource.data.category == resource.data.category;
+      allow delete: if false;
+    }
+
+    // ============================================================ sos_requests
+    // Canonical emergency record. Never deleted.
+
+    function statusUpdateOk(sosId) {
+      let before = resource.data;
+      let after = request.resource.data;
+      let s = after.rescueStatus;
+      let v = after.statusVersion;
+      // cheap checks first, so refused writes stop early
+      return v == before.statusVersion + 1
+        && s in allowedNext(before.rescueStatus)
+        && statusUpdateDetailsOk(sosId, before, after, s, v, stampFields(s));
+    }
+
+    function statusUpdateDetailsOk(sosId, before, after, s, v, f) {
+      let h = getAfter(historyPath(sosId, v)).data;
+      return after.diff(before).affectedKeys().hasOnly(
+               ['rescueStatus', 'statusVersion', 'statusUpdatedAt',
+                'statusUpdatedBy', 'updatedAt'].concat(f))
+        && after.statusUpdatedBy == uid()
+        && after.statusUpdatedAt == request.time
+        && stampsOk(after, s, f)
+        && (s != 'TEAM_ASSIGNED' || assignmentLinkOk(sosId, after))
+        && h.newStatus == s
+        && h.previousStatus == before.rescueStatus
+        && h.changedBy == uid();
+    }
+
+    // TEAM_ASSIGNED must point at an ACTIVE assignment for this SOS that is
+    // created in the same batch (see rescue_assignments below).
+    function assignmentLinkOk(sosId, d) {
+      let a = getAfter(assignmentPath(d.currentAssignmentId)).data;
+      return d.currentAssignmentId is string
+        && a.sosId == sosId && a.status == 'ACTIVE'
+        && d.assignedTeam is map && d.assignedTeam.keys().hasOnly(['id', 'name'])
+        && d.assignedTeam.id == a.teamId && d.assignedTeam.name == a.teamName
+        && d.assignedPersonnelCount == a.personnelIds.size();
+    }
+
+
+    // Staff linking a phone report to the record / updating chat summary.
+    // Rescue status fields are not touched here.
+    function intakeMergeOk(sosId) {
+      let before = resource.data;
+      let after = request.resource.data;
+      let changed = after.diff(before).affectedKeys();
+      return changed.hasOnly(['ownerUid', 'app', 'location', 'battery',
+                              'deviceCreatedAt', 'chat', 'updatedAt'])
+        && validLocation(after.get('location', null))
+        && validBattery(after.get('battery', null))
+        && (!('ownerUid' in changed)
+            || (before.ownerUid == null
+                && after.ownerUid == get(reportPath(sosId)).data.ownerUid));
+    }
+
+    // ---- Phase 2 bridge (mirror: backend/rescue_centre/bridge/mapper.py)
+
+    function meshKeys() {
+      return ['receivedAtRescue', 'firstReceivedAt', 'lastSeenAt', 'sessionIds', 'route'];
+    }
+    function validMesh(m) {
+      return m is map && m.keys().hasOnly(meshKeys())
+        && m.receivedAtRescue == true
+        && m.firstReceivedAt is timestamp
+        && m.lastSeenAt is timestamp
+        && m.sessionIds is list && m.sessionIds.size() >= 1 && m.sessionIds.size() <= 20
+        && m.get('route', null) == null;
+    }
+
+    // New canonical record from a mesh SOS packet: always PENDING, version 0,
+    // no owner, no staff stamps (schema.new_sos_request_from_mesh).
+    function bridgeCreateOk(sosId) {
+      let d = request.resource.data;
+      return validSosId(sosId)
+        && d.keys().hasOnly(['sosId', 'ownerUid', 'meshUserId', 'category', 'simulated',
+                             'meshMessage', 'deviceCreatedAt', 'firstSeenAt', 'location',
+                             'battery', 'app', 'mesh', 'rescueStatus', 'statusVersion',
+                             'statusUpdatedAt', 'statusUpdatedBy', 'chat', 'updatedAt'])
+        && d.sosId == sosId
+        && d.get('ownerUid', null) == null
+        && d.get('app', null) == null
+        && d.category in ['MEDICAL', 'FIRE', 'ACCIDENT', 'OTHER']
+        && d.simulated is bool
+        && d.meshMessage is string && d.meshMessage.size() <= 63
+        && d.meshUserId is string && d.meshUserId.size() <= 24
+        && (d.get('deviceCreatedAt', null) == null || d.deviceCreatedAt is timestamp)
+        && d.firstSeenAt is timestamp
+        && d.rescueStatus == 'PENDING'
+        && d.statusVersion == 0
+        && d.get('statusUpdatedBy', null) == null
+        && d.statusUpdatedAt is timestamp
+        && d.updatedAt is timestamp
+        && validLocation(d.get('location', null))
+        && validBattery(d.get('battery', null))
+        && (d.get('chat', null) == null
+            || (d.chat is map && d.chat.keys().hasOnly(['lastMessageAt', 'lastSenderRole'])))
+        && validMesh(d.mesh);
+    }
+
+    function wasEmpty(before, k) { return before.get(k, null) == null; }
+
+    // Same SOS seen again (new Gateway session) or record already created by
+    // staff: the bridge may update mesh details and fill EMPTY intake fields.
+    // Rescue status, stamps, owner, app and chat can never be touched.
+    function bridgeMergeOk() {
+      let before = resource.data;
+      let after = request.resource.data;
+      let changed = after.diff(before).affectedKeys();
+      return changed.hasOnly(['mesh', 'updatedAt', 'location', 'battery',
+                              'deviceCreatedAt', 'meshMessage', 'meshUserId'])
+        && (!('mesh' in changed) || (validMesh(after.mesh)
+            && (!(before.get('mesh', null) is map)
+                || after.mesh.sessionIds.hasAll(before.mesh.get('sessionIds', [])))))
+        && (!('updatedAt' in changed) || after.updatedAt is timestamp)
+        && (!('location' in changed)
+            || (wasEmpty(before, 'location') && validLocation(after.location)))
+        && (!('battery' in changed)
+            || (wasEmpty(before, 'battery') && validBattery(after.battery)))
+        && (!('deviceCreatedAt' in changed)
+            || (wasEmpty(before, 'deviceCreatedAt') && after.deviceCreatedAt is timestamp))
+        && (!('meshMessage' in changed)
+            || (wasEmpty(before, 'meshMessage') && after.meshMessage is string
+                && after.meshMessage.size() <= 63))
+        && (!('meshUserId' in changed)
+            || (wasEmpty(before, 'meshUserId') && after.meshUserId is string
+                && after.meshUserId.size() <= 24));
+    }
+
+    match /sos_requests/{sosId} {
+      allow read: if isStaff() || isBridge()
+        || (signedIn() && resource.data.ownerUid == uid());
+
+      // Staff create the record from a phone report when the bridge has not
+      // (e.g. the phone had internet but the mesh path did not).
+      allow create: if (isOperator() && validSosId(sosId)
+        && request.resource.data.sosId == sosId
+        && request.resource.data.rescueStatus == 'PENDING'
+        && request.resource.data.statusVersion == 0
+        && validLocation(request.resource.data.get('location', null))
+        && validBattery(request.resource.data.get('battery', null))
+        && (request.resource.data.get('ownerUid', null) == null
+            || request.resource.data.ownerUid == get(reportPath(sosId)).data.ownerUid))
+        || (isBridge() && bridgeCreateOk(sosId));
+
+      allow update: if (isOperator() && (statusUpdateOk(sosId) || intakeMergeOk(sosId)))
+        || (isBridge() && bridgeMergeOk());
+      allow delete: if false;
+
+      // ---------------------------------------------------- status_history
+      match /status_history/{historyId} {
+        allow read: if isStaff()
+          || (signedIn() && get(requestPath(sosId)).data.ownerUid == uid());
+        allow create: if isOperator()
+          && request.resource.data.keys().hasOnly(
+               ['sosId', 'version', 'previousStatus', 'newStatus', 'changedBy',
+                'changedByName', 'changedAt', 'note'])
+          && request.resource.data.sosId == sosId
+          && historyId == 'v' + string(request.resource.data.version)
+          && getAfter(requestPath(sosId)).data.statusVersion == request.resource.data.version
+          && getAfter(requestPath(sosId)).data.rescueStatus == request.resource.data.newStatus
+          && request.resource.data.changedBy == uid()
+          && request.resource.data.changedAt == request.time;
+        allow update, delete: if false;
+      }
+
+      // ---------------------------------------------------- locations
+      match /locations/{locationId} {
+        allow read: if isStaff();
+        // Bridge only, create-only (ID = session + fix time + coordinate hash,
+        // so a retry can never add a second copy). Real fixes only.
+        allow create: if isBridge()
+          && locationId.matches('^s[0-9]{1,10}_[0-9]{1,12}_[0-9a-f]{6}$')
+          && request.resource.data.keys().hasOnly(
+               ['sosId', 'lat', 'lon', 'source', 'at', 'sessionId', 'observedAt'])
+          && request.resource.data.sosId == sosId
+          && validLocation(request.resource.data)
+          && request.resource.data.source == 'mesh_location'
+          && request.resource.data.at is timestamp
+          && request.resource.data.observedAt is timestamp
+          && request.resource.data.sessionId is int;
+        allow update, delete: if false;
+      }
+
+      // ---------------------------------------------------- messages
+      // u_XXXX = user, r_XXXX = Rescue Centre, m_<session>_<id> = untagged mesh.
+      // Text limit 56 = 63-byte mesh field minus "[TAG] ". (Rules count
+      // characters; the app and dashboard also enforce the 56-BYTE limit.)
+
+      function sosOpenForUser() {
+        return !exists(requestPath(sosId))
+          || !chatClosed(get(requestPath(sosId)).data.rescueStatus);
+      }
+
+      function validText(d) {
+        return d.sosId == sosId && d.text is string
+          && d.text.trim().size() >= 1 && d.text.size() <= 56;
+      }
+
+      // Bridge: mesh copy of a USER message. u_TAG (tagged, <= 56) merges
+      // with the phone's copy; m_<session>_<id> (untagged, <= 63 bytes).
+      function bridgeMessageOk(messageId) {
+        let d = request.resource.data;
+        return (messageId.matches('^u_[0-9A-Z]{4}$')
+                || messageId.matches('^m_[0-9]{1,10}_[0-9]{1,10}$'))
+          && d.keys().hasOnly(['sosId', 'text', 'senderRole', 'senderUid', 'createdAt',
+                               'viaMesh', 'meshSessionId', 'meshMessageId', 'readByStaff'])
+          && d.sosId == sosId
+          && d.text is string && d.text.trim().size() >= 1
+          && d.text.size() <= (messageId.matches('^u_.*') ? 56 : 63)
+          && d.senderRole == 'user'
+          && d.senderUid == null
+          && d.createdAt is timestamp
+          && d.viaMesh == true
+          && d.meshSessionId is int
+          && d.meshMessageId is int
+          && d.readByStaff == false;
+      }
+
+      match /messages/{messageId} {
+        allow read: if isStaff() || (ownsReport(sosId) && sosOpenForUser())
+          || (isMeshSender() && resource.data.senderRole == 'rescue_centre');
+
+        allow create: if (isBridge() && bridgeMessageOk(messageId)) || (validText(request.resource.data) && (
+          (
+            // user message from the phone
+            ownsReport(sosId) && sosOpenForUser()
+            && messageId.matches('^u_[0-9A-Z]{4}$')
+            && request.resource.data.keys().hasOnly(
+                 ['sosId', 'text', 'senderRole', 'senderUid', 'clientCreatedAt', 'viaApp'])
+            && request.resource.data.senderRole == 'user'
+            && request.resource.data.senderUid == uid()
+            && request.resource.data.viaApp == true
+            && request.resource.data.clientCreatedAt is timestamp
+          ) || (
+            // Rescue Centre reply from the dashboard
+            isOperator()
+            && messageId.matches('^r_[0-9A-Z]{4}$')
+            && request.resource.data.keys().hasOnly(
+                 ['sosId', 'text', 'senderRole', 'senderUid', 'senderName',
+                  'createdAt', 'meshDelivery', 'readByStaff'])
+            && request.resource.data.senderRole == 'rescue_centre'
+            && request.resource.data.senderUid == uid()
+            && request.resource.data.createdAt == request.time
+            && request.resource.data.meshDelivery == 'QUEUED'
+            && request.resource.data.readByStaff == true
+          )));
+
+        allow update: if
+          (
+            // phone merges its copy onto a message the bridge already stored
+            // from the mesh: may only add its own uid / phone time.
+            ownsReport(sosId) && sosOpenForUser()
+            && messageId.matches('^u_[0-9A-Z]{4}$')
+            && resource.data.senderRole == 'user'
+            && request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['senderUid', 'clientCreatedAt', 'viaApp'])
+            && request.resource.data.senderUid == uid()
+          ) || (
+            // bridge: the phone stored this message first (same [TAG]); the
+            // bridge may only record that it also arrived over the mesh.
+            isBridge()
+            && resource.data.senderRole == 'user'
+            && request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['viaMesh', 'meshSessionId', 'meshMessageId'])
+            && request.resource.data.viaMesh == true
+            && request.resource.data.meshSessionId is int
+            && request.resource.data.meshMessageId is int
+          ) || (
+            // mesh sender records whether a staff reply was handed to Node 4
+            // (REACHED_GATEWAY only after a REPLY_ACK from Node 1, protocol v3).
+            isMeshSender()
+            && messageId.matches('^r_[0-9A-Z]{4}$')
+            && resource.data.senderRole == 'rescue_centre'
+            && request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['meshDelivery', 'meshDeliveryAt', 'meshDeliveryNote', 'meshSessionId',
+                           'meshReplyId'])
+            && request.resource.data.meshDelivery in
+                 ['ACCEPTED_BY_RECEIVER', 'FAILED', 'SESSION_UNAVAILABLE', 'REACHED_GATEWAY']
+            && (request.resource.data.get('meshReplyId', null) == null
+                || request.resource.data.meshReplyId is int)
+            && request.resource.data.meshDeliveryAt == request.time
+            && (request.resource.data.get('meshDeliveryNote', null) == null
+                || (request.resource.data.meshDeliveryNote is string
+                    && request.resource.data.meshDeliveryNote.size() <= 200))
+          ) || (
+            // operators mark a user message as read (viewers are read-only)
+            isOperator()
+            && request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['readByStaff', 'readAt', 'readBy'])
+            && request.resource.data.readByStaff == true
+            && request.resource.data.readBy == uid()
+            && request.resource.data.readAt == request.time
+          );
+
+        allow delete: if false;
+      }
+    }
+
+    // Staff Messages page: unread messages across all conversations.
+    match /{path=**}/messages/{messageId} {
+      allow read: if isStaff()
+        || (isMeshSender() && resource.data.senderRole == 'rescue_centre');
+    }
+    // Staff timeline queries across all SOS (the mesh sender uses mesh_delivery instead).
+    match /{path=**}/status_history/{historyId} {
+      allow read: if isStaff();
+    }
+
+    // ============================================================ rescue teams
+    // Re-added 2026-12-02. Never deleted; assignments are kept permanently.
+
+    function validTeam(d) {
+      return d.keys().hasOnly(['name', 'description', 'active', 'createdAt', 'createdBy',
+                               'updatedAt', 'updatedBy'])
+        && d.name is string && d.name.trim().size() >= 1 && d.name.size() <= 60
+        && (d.get('description', null) == null
+            || (d.description is string && d.description.size() <= 200))
+        && d.active is bool
+        && d.updatedBy == uid() && d.updatedAt == request.time;
+    }
+
+    match /rescue_teams/{teamId} {
+      allow read: if isStaff();
+      allow create: if isOperator() && teamId.matches('^[A-Za-z0-9_-]{1,40}$')
+        && validTeam(request.resource.data)
+        && request.resource.data.createdBy == uid()
+        && request.resource.data.createdAt == request.time;
+      allow update: if isOperator() && validTeam(request.resource.data)
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.createdBy == resource.data.createdBy;
+      allow delete: if false;
+    }
+
+    function validPersonnel(d) {
+      return d.keys().hasOnly(['name', 'phone', 'role', 'teamId', 'availability',
+                               'currentSosId', 'currentAssignmentId', 'createdAt',
+                               'createdBy', 'updatedAt', 'updatedBy'])
+        && d.name is string && d.name.trim().size() >= 1 && d.name.size() <= 60
+        && d.phone is string && d.phone.matches('^[+0-9 ()-]{3,20}$')
+        && d.role is string && d.role.trim().size() >= 1 && d.role.size() <= 40
+        && (d.get('teamId', null) == null
+            || (d.teamId is string && exists(teamPath(d.teamId))))
+        && d.availability in ['AVAILABLE', 'ASSIGNED', 'BUSY', 'UNAVAILABLE']
+        && d.updatedBy == uid() && d.updatedAt == request.time;
+    }
+
+    match /rescue_personnel/{personnelId} {
+      allow read: if isStaff();
+      // New personnel are never created as ASSIGNED.
+      allow create: if isOperator() && personnelId.matches('^[A-Za-z0-9_-]{1,40}$')
+        && validPersonnel(request.resource.data)
+        && request.resource.data.availability in ['AVAILABLE', 'BUSY', 'UNAVAILABLE']
+        && request.resource.data.get('currentSosId', null) == null
+        && request.resource.data.get('currentAssignmentId', null) == null
+        && request.resource.data.createdBy == uid()
+        && request.resource.data.createdAt == request.time;
+      allow update: if isOperator() && validPersonnel(request.resource.data)
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.createdBy == resource.data.createdBy
+        && (
+          // AVAILABLE -> ASSIGNED: only by an ACTIVE assignment in the same batch
+          (request.resource.data.availability == 'ASSIGNED'
+            && resource.data.availability == 'AVAILABLE'
+            && request.resource.data.currentAssignmentId is string
+            && getAfter(assignmentPath(request.resource.data.currentAssignmentId)).data.status == 'ACTIVE'
+            && personnelId in getAfter(assignmentPath(request.resource.data.currentAssignmentId)).data.personnelIds
+            && request.resource.data.currentSosId
+                 == getAfter(assignmentPath(request.resource.data.currentAssignmentId)).data.sosId)
+          // still ASSIGNED: details may be edited, the assignment link may not
+          || (request.resource.data.availability == 'ASSIGNED'
+            && resource.data.availability == 'ASSIGNED'
+            && request.resource.data.currentAssignmentId == resource.data.currentAssignmentId
+            && request.resource.data.currentSosId == resource.data.currentSosId)
+          // manual availability or release: no assignment link
+          || (request.resource.data.availability in ['AVAILABLE', 'BUSY', 'UNAVAILABLE']
+            && request.resource.data.get('currentAssignmentId', null) == null
+            && request.resource.data.get('currentSosId', null) == null)
+        );
+      allow delete: if false;
+    }
+
+    // Each listed person must be switched to ASSIGNED in the same batch
+    // (which their own rule only allows from AVAILABLE). Max 8 people.
+    function memberAssigned(ids, i, assignmentId) {
+      return ids.size() <= i
+        || getAfter(personnelPath(ids[i])).data.currentAssignmentId == assignmentId;
+    }
+
+    match /rescue_assignments/{assignmentId} {
+      allow read: if isStaff();
+      allow create: if isOperator() && assignmentId.matches('^[A-Za-z0-9_-]{1,40}$')
+        && request.resource.data.keys().hasOnly(
+             ['sosId', 'teamId', 'teamName', 'personnelIds', 'personnel', 'status',
+              'assignedAt', 'assignedBy', 'assignedByName'])
+        && validSosId(request.resource.data.sosId)
+        && request.resource.data.status == 'ACTIVE'
+        && request.resource.data.assignedAt == request.time
+        && request.resource.data.assignedBy == uid()
+        && request.resource.data.teamId is string
+        && exists(teamPath(request.resource.data.teamId))
+        && get(teamPath(request.resource.data.teamId)).data.active == true
+        && request.resource.data.teamName == get(teamPath(request.resource.data.teamId)).data.name
+        && request.resource.data.personnelIds is list
+        && request.resource.data.personnelIds.size() >= 1
+        && request.resource.data.personnelIds.size() <= 8
+        && request.resource.data.personnelIds.toSet().size() == request.resource.data.personnelIds.size()
+        && request.resource.data.personnel is list
+        && request.resource.data.personnel.size() == request.resource.data.personnelIds.size()
+        && getAfter(requestPath(request.resource.data.sosId)).data.rescueStatus == 'TEAM_ASSIGNED'
+        && getAfter(requestPath(request.resource.data.sosId)).data.currentAssignmentId == assignmentId
+        && memberAssigned(request.resource.data.personnelIds, 0, assignmentId)
+        && memberAssigned(request.resource.data.personnelIds, 1, assignmentId)
+        && memberAssigned(request.resource.data.personnelIds, 2, assignmentId)
+        && memberAssigned(request.resource.data.personnelIds, 3, assignmentId)
+        && memberAssigned(request.resource.data.personnelIds, 4, assignmentId)
+        && memberAssigned(request.resource.data.personnelIds, 5, assignmentId)
+        && memberAssigned(request.resource.data.personnelIds, 6, assignmentId)
+        && memberAssigned(request.resource.data.personnelIds, 7, assignmentId);
+      // Only ACTIVE -> RELEASED (rescue completed or cancelled). Never deleted.
+      allow update: if isOperator()
+        && resource.data.status == 'ACTIVE'
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['status', 'releasedAt', 'releasedBy'])
+        && request.resource.data.status == 'RELEASED'
+        && request.resource.data.releasedAt == request.time
+        && request.resource.data.releasedBy == uid();
+      allow delete: if false;
+    }
+
+    // What the mesh sender last handed to Node 4 for this SOS's status
+    // (one doc per SOS). Kept out of sos_requests on purpose: the sender
+    // has no write access to emergency records at all.
+    match /user_notifications/{sosId} {
+      allow read: if isStaff() || isMeshSender();
+      allow create, update: if isMeshSender() && validSosId(sosId)
+        && request.resource.data.keys().hasOnly(
+             ['sosId', 'version', 'status', 'state', 'at', 'note', 'sessionId', 'replyId'])
+        && request.resource.data.sosId == sosId
+        && request.resource.data.version is int
+        && request.resource.data.version >= 0
+        && request.resource.data.version <= get(requestPath(sosId)).data.statusVersion
+        && request.resource.data.status in ['PENDING', 'APPROVED', 'REJECTED', 'TEAM_ASSIGNED',
+             'RESCUE_DISPATCHED', 'REACHED_LOCATION', 'RESCUE_IN_PROGRESS', 'RESOLVED', 'CANCELLED']
+        && request.resource.data.state in ['QUEUED', 'ACCEPTED_BY_RECEIVER', 'FAILED',
+             'SESSION_UNAVAILABLE', 'REACHED_GATEWAY']
+        && (request.resource.data.get('replyId', null) == null
+            || request.resource.data.replyId is int)
+        && request.resource.data.at == request.time
+        && (request.resource.data.get('note', null) == null
+            || (request.resource.data.note is string && request.resource.data.note.size() <= 200))
+        && (request.resource.data.get('sessionId', null) == null
+            || request.resource.data.sessionId is int);
+      allow delete: if false;
+    }
+
+    // ============================================================ mesh_delivery
+    // Minimal per-SOS document for the mesh sender (Firestore rules cannot hide fields
+    // of a readable document, so the sender gets this separate document instead of the
+    // SOS record). Fields: status, version, status note, mesh / app session IDs.
+    // Every writer must keep it equal to the record / history it writes in the same batch:
+    //   operator - status fields, together with the status change (statusUpdateOk)
+    //   bridge   - meshSessionIds, together with the record's mesh.sessionIds
+    //   Admin SDK (laptop sync, cloud API) - not subject to rules.
+
+    function deliveryKeys() {
+      return ['sosId', 'rescueStatus', 'statusVersion', 'statusNote',
+              'meshSessionIds', 'appSessionIds', 'updatedAt'];
+    }
+    function deliveryShapeOk(sosId) {
+      let d = request.resource.data;
+      return validSosId(sosId) && d.keys().hasOnly(deliveryKeys())
+        && d.sosId == sosId && d.updatedAt is timestamp;
+    }
+    function operatorDeliveryOk(sosId, changed) {
+      let d = request.resource.data;
+      let rec = getAfter(requestPath(sosId)).data;
+      return changed.hasOnly(['sosId', 'rescueStatus', 'statusVersion', 'statusNote', 'updatedAt'])
+        && d.statusVersion is int && d.statusVersion >= 1
+        && d.rescueStatus == rec.rescueStatus
+        && d.statusVersion == rec.statusVersion
+        && d.get('statusNote', null) == getAfter(historyPath(sosId, d.statusVersion)).data.get('note', null);
+    }
+    function bridgeDeliveryOk(sosId, changed) {
+      return changed.hasOnly(['sosId', 'meshSessionIds', 'updatedAt'])
+        && request.resource.data.meshSessionIds is list
+        && request.resource.data.meshSessionIds == getAfter(requestPath(sosId)).data.mesh.sessionIds;
+    }
+
+    match /mesh_delivery/{sosId} {
+      allow read: if isStaff() || isMeshSender();
+      allow create: if deliveryShapeOk(sosId) && (
+        (isOperator() && operatorDeliveryOk(sosId, request.resource.data.keys()))
+        || (isBridge() && bridgeDeliveryOk(sosId, request.resource.data.keys())));
+      allow update: if deliveryShapeOk(sosId) && (
+        (isOperator() && operatorDeliveryOk(sosId, request.resource.data.diff(resource.data).affectedKeys()))
+        || (isBridge() && bridgeDeliveryOk(sosId, request.resource.data.diff(resource.data).affectedKeys())));
+      allow delete: if false;
+    }
+
+    // Mesh sender accounts: Admin SDK only.
+    match /mesh_senders/{senderUid} {
+      allow read: if signedIn() && senderUid == uid();
+      allow write: if false;
+    }
+
+    // ============================================================ other data
+
+    // Gateway session -> SOS ID. Bridge only, create-only (never re-pointed).
+    match /mesh_sessions/{sessionId} {
+      allow read: if isStaff() || isBridge();
+      allow create: if isBridge()
+        && sessionId.matches('^[1-9][0-9]{0,9}$')
+        && request.resource.data.keys().hasOnly(['sessionId', 'sosId', 'meshUserId', 'createdAt'])
+        && request.resource.data.sessionId == int(sessionId)
+        && validSosId(request.resource.data.sosId)
+        && request.resource.data.createdAt is timestamp;
+      allow update, delete: if false;
+    }
+
+    // Node 4 status exactly as observed by the bridge; no other client edits.
+    match /nodes/{nodeId} {
+      allow read: if isStaff();
+      allow create, update: if isBridge() && nodeId == 'node4'
+        && request.resource.data.keys().hasOnly(
+             ['nodeId', 'role', 'lastSeenAt', 'lastPollAt', 'lastPollOk', 'lastError',
+              'observedBy', 'updatedAt'])
+        && request.resource.data.nodeId == nodeId
+        && request.resource.data.observedBy == uid()
+        && request.resource.data.lastPollOk is bool
+        && (request.resource.data.lastSeenAt == null || request.resource.data.lastSeenAt is timestamp)
+        && (request.resource.data.lastError == null
+            || (request.resource.data.lastError is string
+                && request.resource.data.lastError.size() <= 200))
+        && request.resource.data.updatedAt is timestamp;
+      allow delete: if false;
+    }
+
+    // Bridge accounts: created/deactivated with the Admin SDK only
+    // (backend/rescue_centre/bridge/setup_bridge_account.py).
+    match /bridges/{bridgeUid} {
+      allow read: if signedIn() && bridgeUid == uid();
+      allow write: if false;
+    }
+
+    match /staff/{staffUid} {
+      allow read: if (signedIn() && staffUid == uid()) || isStaff();
+      allow write: if false;          // Admin SDK only (backend/rescue_centre/admin_tools.py)
+
+      match /fcm_tokens/{tokenId} {
+        allow read, create, delete: if isStaff() && staffUid == uid();
+        allow update: if false;
+      }
+    }
+
+    match /users/{userUid} {
+      // profile = phone number: the user and operators only (not viewers, bridge or sender)
+      allow read: if (signedIn() && userUid == uid()) || isOperator();
+      allow create, update: if signedIn() && userUid == uid()
+        && request.resource.data.keys().hasOnly(['displayName', 'phone', 'updatedAt'])
+        && (!('displayName' in request.resource.data)
+            || (request.resource.data.displayName is string
+                && request.resource.data.displayName.size() <= 60))
+        && (!('phone' in request.resource.data)
+            || (request.resource.data.phone is string
+                && request.resource.data.phone.size() <= 20));
+      allow delete: if false;
+
+      match /fcm_tokens/{tokenId} {
+        allow read, create, delete: if signedIn() && userUid == uid();
+        allow update: if false;
+      }
+    }
+
+    // Everything else is denied by default.
+  }
+}

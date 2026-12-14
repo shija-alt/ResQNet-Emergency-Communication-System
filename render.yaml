@@ -1,0 +1,33 @@
+# Render Blueprint - ResQNet cloud Rescue Centre (free web service).
+# Dashboard + Rescue Centre API in ONE service (same origin: secure login cookie, no CORS).
+# Node 4 is on the Rescue Centre's local Wi-Fi, so this service runs in CLOUD MODE: SOS and
+# status changes arrive through Firestore (written by the laptop server's cloud sync).
+# Secrets are NOT in this file: they are entered in the Render dashboard (sync: false / secret file).
+# Guide: docs/free_hosting_render.md
+services:
+  - type: web
+    name: resqnet-rescue-centre
+    runtime: python
+    plan: free
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: python live_server.py          # reads $PORT, binds 0.0.0.0 on Render
+    healthCheckPath: /health
+    autoDeploy: false
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.14"
+      - key: RESQNET_NODE4_URL                   # cloud mode: no Node 4 polling
+        value: "off"
+      - key: RESQNET_CLOUD_SYNC                  # data via Firestore (Spark free quota)
+        value: "1"
+      - key: RESQNET_FIREBASE_CREDENTIALS        # Render "Secret File" named firebase-admin.json
+        value: /etc/secrets/firebase-admin.json
+      - key: RESQNET_COOKIE_SECURE               # HTTPS only cookie
+        value: "1"
+      - key: RESQNET_ALLOWED_HOSTS
+        value: "*.onrender.com"
+      - key: RESQNET_ADMIN_USERNAME              # operator login (entered in the Render dashboard)
+        sync: false
+      - key: RESQNET_ADMIN_PASSWORD
+        sync: false

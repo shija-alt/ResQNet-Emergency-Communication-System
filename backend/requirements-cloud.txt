@@ -1,0 +1,9 @@
+# ResQNet Cloud API (backend/cloud_api.py) - production dependencies for the Cloud Run image.
+# Pinned to the exact versions the automated tests ran with (2026-12-11, Python 3.14).
+# The laptop server keeps using requirements.txt.
+fastapi==0.165.0
+starlette==1.10.0
+pydantic==2.14.4
+uvicorn==0.54.0
+firebase-admin==7.8.0
+google-auth==2.63.1

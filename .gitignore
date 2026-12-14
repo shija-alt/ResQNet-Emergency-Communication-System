@@ -1,0 +1,271 @@
+# Miscellaneous
+*.class
+*.log
+*.pyc
+*.swp
+.DS_Store
+.atom/
+.build/
+.buildlog/
+.history
+.svn/
+.swiftpm/
+migrate_working_dir/
+
+# IntelliJ related
+*.iml
+*.ipr
+*.iws
+.idea/
+
+# The .vscode folder contains launch configuration and tasks you configure in
+# VS Code which you may wish to be included in version control, so this line
+# is commented out by default.
+#.vscode/
+
+# Flutter/Dart/Pub related
+**/doc/api/
+**/ios/Flutter/.last_build_id
+.dart_tool/
+.flutter-plugins-dependencies
+.pub-cache/
+.pub/
+/build/
+/coverage/
+
+# Symbolication related
+app.*.symbols
+
+# Obfuscation related
+app.*.map.json
+
+# Android Studio will place build artifacts here
+/android/app/debug
+/android/app/profile
+/android/app/release
+
+# Firebase Admin credentials (private key - never commit or ship)
+backend/serviceAccountKey.json
+**/serviceAccountKey*.json
+# The active key lives OUTSIDE the project (%USERPROFILE%\resqnet-secrets\). These patterns
+# only protect against a copy accidentally dropped into the project.
+**/resqnet-secrets/
+*.env
+**/resqnet-admin*.json
+**/*firebase-adminsdk*.json
+
+# Python
+__pycache__/
+.venv/
+
+# Node (Firestore rules tests)
+node_modules/
+
+# Phase 2 bridge: secrets and local queue (never commit)
+backend/bridge.env
+backend/bridge_data/
+
+# Mesh sender: secrets and local record (never commit)
+backend/mesh_sender.env
+backend/mesh_sender_data/
+
+# Live hardware backend: local SOS data
+backend/live_data/
+
+# Environment files with real values (examples are kept)
+.env
+.env.*
+**/.env
+**/.env.*
+!**/.env.example
+
+# ResQNet development backups - keep locally
+backup_before_*/
+
+# Firebase and deployment secrets
+.firebase/
+firebase-debug.log
+*.pem
+*.key
+# Generated Flutter and native build files
+**/build/
+**/ephemeral/
+**/.cxx/
+**/.plugin_symlinks/
+# Flutter generated files
+.dart_tool/
+**/build/
+**/ephemeral/
+**/.plugin_symlinks/
+
+# Local device/network data
+backend/rescuemesh_link_metrics.json
+
+# Firebase private credentials
+*serviceAccount*.json
+*service-account*.json
+*adminsdk*.json
+.env
+.env.*
+*.pem
+*.key
+# Python generated files
+__pycache__/
+*.py[cod]
+
+# Local databases and emergency records
+backend/live_data/
+*.db
+*.db-shm
+*.db-wal
+
+# Local network metrics
+backend/rescuemesh
+# ==============================
+# Flutter / Dart
+# ==============================
+.dart_tool/
+.flutter-plugins-dependencies
+.pub-cache/
+.pub/
+**/doc/api/
+**/ios/Flutter/.last_build_id
+**/build/
+**/ephemeral/
+**/.plugin_symlinks/
+**/.cxx/
+build/
+coverage/
+
+# Flutter build artifacts
+/android/app/debug
+/android/app/profile
+/android/app/release
+
+# Symbolication and obfuscation
+app.*.symbols
+app.*.map.json
+
+# ==============================
+# Python
+# ==============================
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# ==============================
+# Node
+# ==============================
+node_modules/
+
+# ==============================
+# IDE and editor
+# ==============================
+.idea/
+*.iml
+*.ipr
+*.iws
+.atom/
+# .vscode/
+
+# ==============================
+# Operating system / miscellaneous
+# ==============================
+*.class
+*.log
+*.swp
+.DS_Store
+.build/
+.buildlog/
+.history
+.svn/
+.swiftpm/
+migrate_working_dir/
+
+# ==============================
+# Environment files
+# ==============================
+.env
+.env.*
+**/.env
+**/.env.*
+!**/.env.example
+
+# ==============================
+# Firebase / private credentials
+# ==============================
+.firebase/
+firebase-debug.log
+backend/serviceAccountKey.json
+**/serviceAccountKey*.json
+**/resqnet-admin*.json
+**/*firebase-adminsdk*.json
+**/*serviceAccount*.json
+**/*service-account*.json
+*.pem
+*.key
+**/resqnet-secrets/
+*.env
+
+# ==============================
+# ResQNet local data
+# ==============================
+backend/live_data/
+backend/bridge_data/
+backend/mesh_sender_data/
+backend/bridge.env
+backend/mesh_sender.env
+backend/rescuemesh_link_metrics.json
+
+# Local databases
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# ==============================
+# Development backups
+# ==============================
+backup_before_*/
+_link_metrics.json
+# ------------------------------------------------------------------ public-repo hardening
+# Credentials / secrets (never commit; keep keys OUTSIDE the repository)
+**/serviceAccountKey*.json
+**/*firebase-adminsdk*.json
+**/*-adminsdk-*.json
+**/resqnet-admin*.json
+**/resqnet-secrets/
+*.env
+**/credentials*.json
+**/client_secret*.json
+*.pem
+*.p12
+*.pfx
+*.jks
+*.keystore
+**/key.properties
+**/local.properties
+# Local data, logs and databases (may contain SOS locations / personal data)
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.log
+hs_err_pid*.log
+backend/live_data/
+backend/bridge_data/
+backend/mesh_sender_data/
+# Local tooling / generated files
+.idea/
+*.iml
+.vscode/
+.flutter-plugins
+.flutter-plugins-dependencies
+**/ephemeral/
+**/__pycache__/
+.pytest_cache/
+.venv/
+venv/
+backup_before_*/

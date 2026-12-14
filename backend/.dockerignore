@@ -1,0 +1,14 @@
+# Allow-list: the Cloud API image contains ONLY what it runs. Everything else in backend/
+# (service-account key, local databases, logs, env files, tests, laptop server) stays out.
+*
+!cloud_api.py
+!requirements-cloud.txt
+!rescue_centre/
+
+# never, even inside the allowed folder
+**/__pycache__
+**/*.pyc
+**/serviceAccountKey*.json
+**/*.env
+**/*.db
+**/*.log

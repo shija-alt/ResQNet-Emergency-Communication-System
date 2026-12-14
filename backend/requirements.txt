@@ -1,0 +1,9 @@
+# ResQNet backend dependencies
+# Install: python -m pip install -r backend/requirements.txt
+
+# Existing virtual-mesh backend (backend/main.py) - versions already in use
+fastapi>=0.165.0
+uvicorn>=0.54.0
+
+# Rescue Centre: Firebase Admin SDK (server side only, never in Flutter/web code)
+firebase-admin>=7.0.0

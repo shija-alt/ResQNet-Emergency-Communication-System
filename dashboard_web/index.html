@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ResQNet Rescue Centre</title>
+  <link rel="stylesheet" href="vendor/leaflet/leaflet.css">
+  <link rel="stylesheet" href="css/style.css">
+  <link rel="icon" type="image/png" href="img/favicon-32.png">
+  <script src="vendor/leaflet/leaflet.js"></script>
+  <script>
+    // ?source=hardware -> same pages, data from backend/live_server.py (Node 4) instead of Firebase
+    if (new URLSearchParams(location.search).get("source") === "hardware") {
+      const m = document.createElement("script");
+      m.type = "importmap";
+      m.textContent = JSON.stringify({ imports: { "./js/firebase.js": "./js/hardware-source.js", "./js/actions.js": "./js/hardware-actions.js" } });
+      document.head.append(m);
+    }
+  </script>
+</head>
+<body>
+  <!-- Staff sign-in -->
+  <section id="login" class="login">
+    <form id="login-form" class="login-box" autocomplete="on">
+      <div class="brand big"><img class="logo" src="img/resqnet-logo-96.png" alt=""> ResQNet</div>
+      <h1>Rescue Centre Dashboard</h1>
+      <p class="muted">Sign in with your Rescue Centre staff account.</p>
+      <label class="field"><span>E-mail</span><input id="email" type="email" required autocomplete="username"></label>
+      <label class="field"><span>Password</span><input id="password" type="password" required autocomplete="current-password"></label>
+      <button class="btn primary wide" type="submit" data-testid="login-submit">Sign in</button>
+      <p id="login-error" class="error" role="alert"></p>
+    </form>
+  </section>
+
+  <!-- Dashboard -->
+  <div id="app" class="app" hidden>
+    <aside class="sidebar">
+      <div class="brand"><img class="logo" src="img/resqnet-logo-96.png" alt=""> ResQNet <small>Rescue Centre</small></div>
+      <nav id="nav">
+        <a href="#overview" data-page="overview"><span class="ico">▦</span> Overview</a>
+        <a href="#map" data-page="map"><span class="ico">⌖</span> Live Emergency Map</a>
+        <a href="#incoming" data-page="incoming"><span class="ico">!</span> Incoming SOS Alerts <span class="count" hidden>0</span></a>
+        <a href="#team" data-page="team"><span class="ico">☰</span> Rescue Team</a>
+        <a href="#history" data-page="history"><span class="ico">⟲</span> Emergency History</a>
+        <a href="#messages" data-page="messages"><span class="ico">✉</span> Messages <span class="count" hidden>0</span></a>
+        <a href="#devices" data-page="devices"><span class="ico">⚙</span> Device Network</a>
+      </nav>
+      <div class="sidebar-foot">
+        <div id="me" class="me"></div>
+        <button id="signout" class="btn small ghost">Sign out</button>
+      </div>
+    </aside>
+    <div class="content">
+      <header class="topbar">
+        <span id="sync-state" class="sync">Connecting…</span>
+        <span id="env-badge" class="badge test" hidden>LOCAL EMULATOR – test data only</span>
+        <label class="check"><input id="show-demo" type="checkbox"> Show DEMO SOS</label>
+      </header>
+      <main id="main"></main>
+    </div>
+  </div>
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
