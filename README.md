@@ -11,6 +11,14 @@
 ![ESP32](https://img.shields.io/badge/ESP32-ESP--NOW-E7352C?logo=espressif)
 ![Firebase](https://img.shields.io/badge/Firebase-Firestore%20(optional)-FFCA28?logo=firebase)
 
+## Live Demo
+
+**ResQNet Rescue Centre Dashboard:** https://resqnet-rescue-centre.onrender.com
+
+> This is a deployed prototype hosted on **Render Free**. The service sleeps when it is not in use, so
+> the first visit may take a little time (up to about a minute) to wake up – please wait and refresh if
+> the page does not load immediately. The dashboard is protected by a Rescue Centre staff sign-in.
+
 ---
 
 ## Screenshots
